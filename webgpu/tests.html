@@ -1,0 +1,69 @@
+<!doctype html><meta charset="utf-8"><title>RIFE WebGPU validation</title>
+<h1>RIFE WebGPU validation</h1>
+<label>Mode <select id="mode"><option value="quality">Quality</option><option value="fast">Fast</option></select></label>
+<button id="parity">Compare with PyTorch</button>
+<button id="suite">Run export checks</button>
+<pre id="status">Ready</pre>
+<script type="module">
+import { createRife } from './rife.js';
+import { enhance } from './pipeline.js';
+const mode = () => document.querySelector('#mode').value;
+const prefix = () => mode() === 'fast' ? 'fast-' : '';
+const status = document.querySelector('#status');
+const log = text => { status.textContent += '\n' + text; };
+const save = (name, body) => fetch('/results/' + prefix() + name, { method: 'PUT', body });
+const bytes = name => fetch('/fixtures/' + name).then(r => { if (!r.ok) throw new Error(name + ': ' + r.status); return r.arrayBuffer(); });
+async function guarded(fn) {
+  status.textContent = 'Running…';
+  for (const button of document.querySelectorAll('button')) button.disabled = true;
+  try { await fn(); log('PASS'); }
+  catch (e) { log('FAIL: ' + e.stack); console.error(e); await save('failure.json', JSON.stringify({error:e.stack})); }
+  finally { for (const button of document.querySelectorAll('button')) button.disabled = false; }
+}
+document.querySelector('#parity').onclick = () => guarded(async () => {
+  const cases = JSON.parse(new TextDecoder().decode(await bytes('parity-cases.json'))), reports = [];
+  const rife = await createRife(cases[0].width, cases[0].height, { onProgress: log, mode: mode() });
+  const device = rife.device, {width:w, height:h} = cases[0];
+  const textures = [0,1].map(() => device.createTexture({size:[w,h], format:'rgba8unorm', usage:GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST}));
+  const output = device.createTexture({size:[w,h],format:'rgba8unorm',usage:GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC});
+  const stride = Math.ceil(w * 4 / 256) * 256;
+  const readback = device.createBuffer({size:stride*h,usage:GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+  try {
+    for (const c of cases) {
+      for (let i=0;i<2;i++) device.queue.writeTexture({texture:textures[i]},await bytes(`input-${c.index+i}.rgba`),{bytesPerRow:w*4},[w,h]);
+      const ce=device.createCommandEncoder();
+      textures.forEach((tex,i)=>rife.ingest(ce,tex,i)); device.queue.submit([ce.finish()]);
+      await rife.interpolate(0,1,c.timestep,output);
+      const copy=device.createCommandEncoder(); copy.copyTextureToBuffer({texture:output},{buffer:readback,bytesPerRow:stride},[w,h]); device.queue.submit([copy.finish()]);
+      await readback.mapAsync(GPUMapMode.READ);
+      const mapped=new Uint8Array(readback.getMappedRange()), actual=new Uint8Array(w*h*4);
+      for(let y=0;y<h;y++) actual.set(mapped.subarray(y*stride,y*stride+w*4),y*w*4);
+      readback.unmap();
+      const expected=new Uint8Array(await bytes(prefix()+c.oracle));
+      let sum=0,sq=0,max=0,large=0;
+      for(let p=0;p<actual.length;p++) if(p%4!==3){const d=Math.abs(actual[p]-expected[p]);sum+=d;sq+=d*d;max=Math.max(max,d);if(d>3)large++;}
+      const count=w*h*3, report={index:c.index,t:c.timestep,mae:sum/count,max,psnr:10*Math.log10(255*255/(sq/count)),pixelsOver3:large/count};
+      reports.push(report); log(JSON.stringify(report));
+      await save(`gpu-${c.index}-${Math.round(c.timestep*10)}.rgba`,actual);
+      if(mode() === 'quality' ? report.mae>0.01 || report.max>2 : report.mae>.1 || report.max>16 || report.pixelsOver3>.0001) throw new Error('PyTorch pixel parity failed');
+    }
+    await save('parity.json',JSON.stringify({reports,rife:rife.stats},null,2));
+  } finally {readback.destroy();output.destroy();textures.forEach(t=>t.destroy());await rife.dispose();}
+});
+document.querySelector('#suite').onclick = () => guarded(async () => {
+  const cases = JSON.parse(new TextDecoder().decode(await bytes('export-cases.json'))), reports=[];
+  for (const c of cases) {
+    log(c.name);
+    const {buffer,stats}=await enhance(new Blob([await bytes(c.file)]),{fps:60,height:480,onProgress:log,mode:mode()});
+    await save(c.name+'.mp4',buffer); reports.push({name:c.name,...stats});
+    if(stats.frames!==c.frames || Math.abs(stats.dst-c.fps)>1e-5 || stats.rife.inferences!==c.inferences) throw new Error('Frame scheduling mismatch: '+JSON.stringify(stats));
+  }
+  let invalid=false;
+  try {await enhance(new Blob(['bad video']));} catch(e) {invalid=true;log('Invalid input rejected: '+e.message);}
+  if(!invalid)throw new Error('Invalid video unexpectedly accepted');
+  const recovery=await enhance(new Blob([await bytes(cases[0].file)]),{height:480,onProgress:log,mode:mode()});
+  if(recovery.stats.frames!==cases[0].frames)throw new Error('Recovery failed');
+  reports.push({name:'recovery',...recovery.stats});
+  await save('export-suite.json',JSON.stringify(reports,null,2));
+});
+</script>

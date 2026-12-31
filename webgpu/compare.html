@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebGPU comparison · Movie Enhancer</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f6f6f4; --card: #fff; --line: #e2e2dd; --muted: #6b6b66; --accent: #2f6fdd; --bad: #c43d3d; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #151514; --card: #1e1e1c; --line: #33332f; --muted: #9a9a93; --accent: #6b9cff; --bad: #ff7676; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); font: 14px/1.45 system-ui, sans-serif; }
+  main { max-width: 1800px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 20px; margin: 0; }
+  a { color: var(--accent); }
+  .sub, .muted { color: var(--muted); }
+  .sub { margin: 4px 0 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+  .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .spacer { flex: 1; }
+  input, select, button { font: inherit; padding: 6px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: inherit; min-width: 0; }
+  button { cursor: pointer; background: var(--accent); color: #fff; border: 0; font-weight: 600; }
+  button.ghost { background: transparent; color: var(--accent); border: 1px solid var(--line); }
+  #t { flex: 1; min-width: 200px; padding: 0; accent-color: var(--accent); }
+  #info { font-variant-numeric: tabular-nums; min-width: 13em; }
+  #panes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+  figure { margin: 0; display: grid; gap: 8px; align-content: start; }
+  figure select { width: 100%; }
+  .view { overflow: hidden; border-radius: 6px; background: #000; aspect-ratio: var(--ar, 16 / 9); cursor: crosshair; }
+  canvas { width: 100%; height: 100%; display: block; object-fit: contain; transform-origin: 0 0; }
+  .stats { font-size: 13px; font-variant-numeric: tabular-nums; }
+  table { border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 13px; }
+  th, td { padding: 3px 14px 3px 0; text-align: right; } th:first-child, td:first-child { text-align: left; }
+  th { color: var(--muted); font-weight: 500; border-bottom: 1px solid var(--line); }
+  .bad { color: var(--bad); }
+  @media (max-width: 900px) { #panes { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <div class="row"><h1>WebGPU comparison</h1><span class="spacer"></span><a href="/">Movie Enhancer</a><a href="/webgpu/enhance">Run the browser pipeline</a></div>
+  <p class="sub">Three videos locked to the same frame. Each pane can show any test clip, saved browser output or finished job. Scores compare the middle and right panes against the left one.</p>
+
+  <div class="card row">
+    <button id="play">Play</button>
+    <button class="ghost" id="prev" aria-label="Previous frame">◀</button>
+    <button class="ghost" id="next" aria-label="Next frame">▶</button>
+    <input type="range" id="t" min="0" value="0" aria-label="Frame">
+    <span id="info"></span>
+    <label>Zoom <select id="zoom"><option>1</option><option>2</option><option>4</option><option>8</option></select>×</label>
+    <button class="ghost" id="score">Score against left pane</button>
+  </div>
+
+  <div id="panes">
+    <figure class="card"><select aria-label="Left video"></select><div class="view"><canvas></canvas></div><div class="stats"></div><div class="metrics muted">Reference for the scores.</div></figure>
+    <figure class="card"><select aria-label="Middle video"></select><div class="view"><canvas></canvas></div><div class="stats"></div><div class="metrics"></div></figure>
+    <figure class="card"><select aria-label="Right video"></select><div class="view"><canvas></canvas></div><div class="stats"></div><div class="metrics"></div></figure>
+  </div>
+  <p class="muted">Space plays, the arrow keys step one frame, and moving the mouse over a pane sets the zoom centre for all three.</p>
+</main>
+<script>
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'})[c]);
+const panes = [...document.querySelectorAll('figure')], sels = panes.map(p => $('select', p)), cans = panes.map(p => $('canvas', p));
+// The videos stay off-page and each frame is copied to a canvas at full resolution. A transformed, paused <video> went
+// black in Chromium 152, and a canvas can also show real pixels (no smoothing) once zoomed in.
+const vids = panes.map(() => Object.assign(document.createElement('video'), { muted: true, playsInline: true, preload: 'auto' }));
+const paint = i => { const v = vids[i], c = cans[i]; if (v.readyState >= 2) c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); };
+vids.forEach((v, i) => {
+  v.onloadedmetadata = () => { cans[i].width = v.videoWidth; cans[i].height = v.videoHeight; };
+  v.onloadeddata = v.onseeked = () => paint(i);
+});
+const q = new URLSearchParams(location.search);
+let list = [], frame = +q.get('f') || 0, FPS = 60, step = null;  // step = [num, den]: output frames per source frame
+
+const chosen = () => sels.map(s => list.find(v => v.url === s.value));
+
+function show() {
+  $('#t').value = frame;
+  const kind = !step ? '' : (frame * step[1]) % step[0] === 0 ? ' · real' : ' · in-between';
+  $('#info').textContent = `frame ${frame} / ${$('#t').max}${kind}`;
+}
+function seek(f) {
+  frame = Math.max(0, Math.min(+$('#t').max, f));
+  vids.forEach(v => { v.currentTime = (frame + 0.5) / FPS; });  // mid-frame, so rounding never lands on a neighbour
+  show();
+  q.set('f', frame); history.replaceState(null, '', '?' + q);
+}
+function pause() { vids.forEach(v => v.pause()); $('#play').textContent = 'Play'; seek(Math.floor(vids[1].currentTime * FPS)); }
+function play() {
+  vids.forEach(v => v.play());
+  $('#play').textContent = 'Pause';
+  const tick = () => {  // the middle pane is the clock; the others are pulled back when they drift past 50 ms
+    if (vids[1].paused) return;
+    if (vids[1].ended || frame >= +$('#t').max) return pause();
+    for (const v of vids) if (Math.abs(v.currentTime - vids[1].currentTime) > 0.05) v.currentTime = vids[1].currentTime;
+    frame = Math.floor(vids[1].currentTime * FPS); show();
+    vids.forEach((_, i) => paint(i));
+    requestAnimationFrame(tick);
+  };
+  tick();
+}
+
+function setup() {
+  const sel = chosen();
+  panes.forEach((p, i) => {
+    const v = sel[i];
+    if (vids[i].dataset.url !== v.url) { vids[i].src = vids[i].dataset.url = v.url; if (i) $('.metrics', p).innerHTML = ''; }
+    const speed = v.fps ? ` · processed at ${(+v.fps).toFixed(0)} fps (${(v.fps / v.rate).toFixed(2)}× realtime)` : '';
+    $('.stats', p).innerHTML = `${v.w}×${v.h} · ${+v.rate.toFixed(3)} fps${speed}${v.mbps ? ` · ${esc(v.mbps)} Mbit/s target` : ''}` +
+      (i ? '' : ` · <a href="/webgpu/enhance?src=${encodeURIComponent(v.url)}">run the browser pipeline on this</a>`);
+    q.set('abc'[i], v.url);
+  });
+  FPS = Math.max(sel[1].rate, sel[2].rate);
+  step = (sel[2].ratio || sel[1].ratio || '').split('/').map(Number);
+  step = step[0] ? [step[0], step[1] || 1] : null;
+  $('#t').max = Math.min(...sel.map(v => Math.round(v.frames / v.rate * FPS))) - 1;
+  $('#panes').style.setProperty('--ar', `${sel[1].w} / ${sel[1].h}`);
+  seek(frame);
+}
+
+function metricsTable(m) {
+  const rows = ['all', 'original', 'interpolated'].filter(k => m[k]);
+  return `<table><tr><th>frames</th><th>VMAF</th><th>PSNR-Y dB</th><th>SSIM</th><th>n</th></tr>` +
+    rows.map(k => `<tr><td>${k}</td><td>${m[k].vmaf.toFixed(2)}</td><td>${m[k].psnr_y.toFixed(2)}</td><td>${m[k].float_ssim.toFixed(4)}</td><td>${m[k].frames}</td></tr>`).join('') + `</table>`;
+}
+$('#score').onclick = async () => {
+  const sel = chosen();
+  $('#score').disabled = true;
+  for (const i of [1, 2]) {  // one at a time: libvmaf already uses every core
+    const out = $('.metrics', panes[i]);
+    out.className = 'metrics muted'; out.textContent = 'scoring… the first time takes about 40 s for a 10 s 4K clip';
+    try {
+      const r = await fetch('/api/webgpu/metrics?' + new URLSearchParams({ video: sel[i].url, ref: sel[0].url, ratio: sel[i].ratio || (step || [1]).join('/') }));
+      if (!r.ok) throw new Error((await r.json()).detail);
+      out.className = 'metrics'; out.innerHTML = metricsTable(await r.json());
+    } catch (e) { out.className = 'metrics bad'; out.textContent = 'scoring failed: ' + e.message; }
+  }
+  $('#score').disabled = false;
+};
+
+$('#play').onclick = () => vids[1].paused ? play() : pause();
+$('#prev').onclick = () => { pause(); seek(frame - 1); };
+$('#next').onclick = () => { pause(); seek(frame + 1); };
+$('#t').oninput = () => { if (!vids[1].paused) pause(); seek(+$('#t').value); };
+// zoom keeps the point under the mouse fixed
+let zx = 0.5, zy = 0.5;
+const zoom = () => {
+  const z = +$('#zoom').value, t = `translate(${-(z - 1) * zx * 100}%, ${-(z - 1) * zy * 100}%) scale(${z})`;
+  cans.forEach(c => { c.style.transform = t; c.style.imageRendering = z >= 4 ? 'pixelated' : 'auto'; });
+};
+$('#zoom').onchange = zoom;
+$('#panes').onmousemove = e => {
+  const r = e.target.closest('.view')?.getBoundingClientRect();
+  if (!r) return;
+  zx = (e.clientX - r.left) / r.width; zy = (e.clientY - r.top) / r.height;
+  zoom();
+};
+document.onkeydown = e => {
+  if (['SELECT', 'INPUT'].includes(e.target.tagName) && e.key !== ' ') return;
+  const btn = { ' ': '#play', ArrowLeft: '#prev', ArrowRight: '#next' }[e.key];
+  if (btn) { e.preventDefault(); $(btn).click(); }
+};
+
+fetch('/api/webgpu').then(r => r.json()).then(vs => {
+  list = vs;
+  if (!list.length) { $('#panes').innerHTML = '<p class="card">No videos yet. Run <code>./setup.sh</code> for the test clips, then <a href="/webgpu/enhance">run the browser pipeline</a>.</p>'; return; }
+  const first = re => list.find(v => re.test(v.label)) || list[0];
+  const start = [first(/groundtruth/), first(/^(apple|job)/), first(/^browser/)];
+  sels.forEach((s, i) => {
+    s.innerHTML = list.map(v => `<option value="${esc(v.url)}">${esc(v.label)}</option>`).join('');
+    s.value = list.some(v => v.url === q.get('abc'[i])) ? q.get('abc'[i]) : start[i].url;
+    s.onchange = setup;
+  });
+  setup();
+}).catch(e => { $('#info').textContent = 'could not load the video list: ' + e.message; });
+</script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+<!doctype html><meta charset="utf-8"><title>RIFE speed and quality experiment</title>
+<h1>RIFE speed and quality experiment</h1>
+<p>Experimental 480px motion estimation; full-resolution warping and 4K output.</p>
+<button id="fixture">Process five-second fixture</button>
+<input aria-label="Video file" id="file" type="file" accept="video/*"><button id="full">Process selected video</button>
+<pre id="log">Ready</pre><video id="preview" controls style="width:800px" hidden></video><p><a id="download" hidden>Download experimental result</a></p>
+<script type="module">
+import {enhance} from './pipeline.js';
+const $=id=>document.getElementById(id),log=s=>$('log').textContent=s;
+async function run(blob,name){
+  document.querySelectorAll('button').forEach(b=>b.disabled=true);
+  try{
+    const begin=performance.now(),{buffer,stats}=await enhance(blob,{onProgress:log});
+    const url=URL.createObjectURL(new Blob([buffer],{type:'video/mp4'}));
+    $('preview').src=url;$('preview').hidden=false;$('download').href=url;$('download').download=name+'.mp4';$('download').hidden=false;
+    stats.readySecs=(performance.now()-begin)/1000;
+    log(JSON.stringify(stats,null,2));
+    await fetch('/results/'+name+'.json',{method:'PUT',body:JSON.stringify(stats,null,2)});
+    await fetch('/results/'+name+'.mp4',{method:'PUT',body:buffer});
+    log(JSON.stringify(stats,null,2)+'\nSaved for independent validation');
+  }catch(e){log(e.stack);await fetch('/results/experiment-error.json',{method:'PUT',body:JSON.stringify({error:e.stack})});}
+  finally{document.querySelectorAll('button').forEach(b=>b.disabled=false);}
+}
+$('fixture').onclick=async()=>run(await fetch('/fixtures/portal-122.mp4').then(r=>r.blob()),'fused-fixture');
+$('full').onclick=()=>run($('file').files[0],'fused-full');
+</script>

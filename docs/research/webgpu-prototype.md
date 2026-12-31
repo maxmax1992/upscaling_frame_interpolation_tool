@@ -1,5 +1,10 @@
 # WebGPU browser prototype, 1080p to 4K60
 
+**Superseded interpolation implementation:** the current browser entry point
+uses RIFE 4.26 on WebGPU. See [RIFE implementation and validation](rife-webgpu-validation.md).
+The measurements below describe the earlier classical block matcher and must
+not be used as current RIFE throughput or quality claims.
+
 Measured 2026-10-02 on the M3 Max, in Chromium 152 (the Claude desktop browser pane). Code is in `webgpu/`. Nothing leaves the browser: WebCodecs decodes, WGSL shaders interpolate and upscale, WebCodecs encodes HEVC in hardware, Mediabunny muxes the MP4 and copies the audio packets.
 
 ## Result
@@ -58,11 +63,8 @@ The remaining errors are small objects that each move on their own (a field of f
 ## Reproduce
 
 ```bash
-python3 webgpu/serve.py
+uv run app.py
 ```
 
-Open `http://localhost:8765/webgpu/?src=/samples/bbb_flying_1080p30.mp4&put=web_bbb.mp4`, wait for "done", then:
-
-```bash
-python3 webgpu/serve.py --score data/webgpu/web_bbb.mp4
-```
+- `http://localhost:8000/webgpu/enhance?src=/samples/bbb_flying_1080p30.mp4&save=1` runs the browser pipeline on the test clip and saves the result.
+- `http://localhost:8000/webgpu` plays the 4K60 master, the Apple output and the browser output frame-locked, with zoom. "Score against left pane" computes VMAF, PSNR and SSIM for the other two.

@@ -1,0 +1,28 @@
+{
+  "model": "RIFE 4.26 Fast",
+  "source": "https://huggingface.co/hzwer/RIFE/resolve/01fdc7e97404120c243c3ea7b427046e5dc7643e/RIFEv4.26_0921.zip",
+  "sourceSha256": "1fa9b9cda3d9b8c3e301359e2595960902f97bf926c08598b0e9957a3f3f760e",
+  "opset": 16,
+  "sha256": "a50d4cd8b398f02d9bdf85d0369a5fc598dda110e4c92d8197c19f2f0b609b92",
+  "bytes": 11463967,
+  "dtype": "mixed float16/float32",
+  "motionScale": 0.25,
+  "warpPrecision": "float32",
+  "padding": "motion input to multiple of 64",
+  "scales": [
+    16,
+    8,
+    4,
+    2,
+    1
+  ],
+  "inputs": [
+    "img0",
+    "img1",
+    "timestep"
+  ],
+  "output": "flowMask",
+  "outputChannels": 5,
+  "layout": "NHWC",
+  "zeroChannelPadding": true
+}

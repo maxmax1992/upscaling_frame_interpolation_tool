@@ -6,7 +6,7 @@
 
 Run: uv run app.py  ->  http://localhost:8000
 """
-import json, math, os, queue, re, shutil, subprocess, sys, threading, time, uuid
+import functools, hashlib, json, math, os, queue, re, shutil, subprocess, sys, threading, time, uuid
 from fractions import Fraction
 from pathlib import Path
 
@@ -18,6 +18,7 @@ from enhance import cuts_from_mafd
 
 ROOT = Path(__file__).parent
 TOOLS, UPLOADS, JOBS = ROOT / "tools", ROOT / "data/uploads", ROOT / "data/jobs"
+WEBGPU, SAMPLES, WOUT = ROOT / "webgpu", ROOT / "samples", ROOT / "data/webgpu"  # browser pipeline: pages, test clips, saved outputs
 RIFE = TOOLS / "rife/rife-ncnn-vulkan"
 ESRGAN = TOOLS / "realesrgan/realesrgan-ncnn-vulkan"
 # OpenProteus: open Topaz-Proteus-style live-action model (from REAL Video Enhancer); animevideov3 for animation
@@ -27,7 +28,7 @@ CHUNK = 96  # source frames per chunk: bounds temp disk (~3 GB of PNGs, ~10 GB w
 # ponytail: BT.709 SDR assumed on decode+encode; HDR/BT.2020 sources need zscale tonemapping.
 COLOR = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
 
-for d in (UPLOADS, JOBS):
+for d in (UPLOADS, JOBS, WOUT):
     d.mkdir(parents=True, exist_ok=True)
 
 
@@ -235,12 +236,16 @@ def measure(job, d, r, tgt, out_w, out_h):
     job["stage"] = "measuring"
     save(job)
     log = d / "vmaf.json"
+    sh(job, vmaf_cmd(d / "output.mp4", job["reference"], log, out_w, out_h, tgt))
+    frames = json.loads(log.read_text())["frames"]
+    job["metrics"] = summarize(frames, r)
+
+
+def vmaf_cmd(out, ref, log, out_w, out_h, tgt):
     graph = (f"[0:v]setpts=PTS-STARTPTS[d];[1:v]scale={out_w}:{out_h}:flags=bicubic,fps={tgt},setpts=PTS-STARTPTS[r];"
              f"[d][r]libvmaf=model=version=vmaf_4k_v0.6.1:feature=name=psnr|name=float_ssim"
              f":log_fmt=json:log_path={log}:n_threads={os.cpu_count()}")
-    sh(job, ["ffmpeg", "-v", "error", "-i", d / "output.mp4", "-i", job["reference"], "-lavfi", graph, "-f", "null", "-"])
-    frames = json.loads(log.read_text())["frames"]
-    job["metrics"] = summarize(frames, r)
+    return ["ffmpeg", "-v", "error", "-i", out, "-i", ref, "-lavfi", graph, "-f", "null", "-"]
 
 
 def summarize(frames, r):
@@ -350,8 +355,94 @@ def retry(jid: str):  # also resumes a cancelled/failed job from its last finish
     return job
 
 
+# ---------------------------------------------------------------- /webgpu: in-browser pipeline + three-way comparison
+@app.get("/webgpu")
+def webgpu_compare():
+    return FileResponse(WEBGPU / "compare.html")
+
+
+@app.get("/webgpu/enhance")
+def webgpu_enhance():
+    return FileResponse(WEBGPU / "index.html")
+
+
+@app.put("/api/webgpu/{name}")
+async def webgpu_save(request: Request, name: str):
+    """The browser pipeline hands over its finished file; the query string (ratio, fps, mbps) is kept beside it."""
+    name = re.sub(r"[^\w.-]", "_", Path(name).name)[:120]
+    if not name.endswith(".mp4"):
+        raise HTTPException(400, "name must end in .mp4")
+    with open(WOUT / name, "wb") as f:
+        async for chunk in request.stream():
+            f.write(chunk)
+    (WOUT / f"{name}.json").write_text(json.dumps(dict(request.query_params)))
+    return {"url": f"/webgpu/out/{name}"}
+
+
+SERVED = {"/samples/": SAMPLES, "/webgpu/out/": WOUT, "/jobs/": JOBS, "/uploads/": UPLOADS}
+
+
+def local(url):
+    """Path of a video this app serves; anything outside the served folders is refused."""
+    for prefix, base in SERVED.items():
+        if url.startswith(prefix):
+            p = (base / url[len(prefix):]).resolve()
+            if p.is_file() and p.is_relative_to(base.resolve()):
+                return p
+    raise HTTPException(400, f"unknown video {url}")
+
+
+@functools.lru_cache(maxsize=512)
+def probed(path, mtime):  # mtime only keys the cache: a rewritten file is probed again
+    return probe(path)
+
+
+@app.get("/api/webgpu")
+def webgpu_videos():
+    """Every video the comparison page can show: test clips, saved browser/CLI outputs, finished jobs."""
+    vids = [(f"sample · {p.name}", f"/samples/{p.name}", {}) for p in sorted(SAMPLES.glob("*.mp4"))]
+    for p in sorted(WOUT.glob("*.mp4")):
+        side = p.with_name(p.name + ".json")
+        meta = json.loads(side.read_text()) if side.exists() else {}
+        vids.append((f"{meta.pop('label', 'browser')} · {p.name}", f"/webgpu/out/{p.name}", meta))
+    vids += [(f"job · {j['name']} · {j['vfi']}+{j['sr']}", f"/jobs/{j['id']}/output.mp4", {"ratio": j.get("ratio"), "fps": j.get("speed")})
+             for j in list_jobs() if j["status"] == "done"]
+    out = []
+    for label, url, meta in vids:
+        try:
+            p = local(url)
+            w, h, rate, dur = probed(p, p.stat().st_mtime)
+        except (HTTPException, subprocess.CalledProcessError, KeyError, IndexError, ZeroDivisionError):
+            continue  # output deleted or not a playable video
+        out.append({"label": label, "url": url, "w": w, "h": h, "rate": float(rate), "frames": round(dur * rate), **meta})
+    return out
+
+
+@app.get("/api/webgpu/metrics")
+def webgpu_metrics(video: str, ref: str, ratio: str = "1"):
+    """VMAF/PSNR/SSIM of one served video against another (the reference is scaled and resampled to match). Cached on disk."""
+    out, truth = local(video), local(ref)
+    try:
+        r = Fraction(ratio)
+    except (ValueError, ZeroDivisionError):
+        raise HTTPException(400, f"bad ratio {ratio}")
+    w, h, rate, _ = probe(out)
+    key = hashlib.sha1(f"{out}|{out.stat().st_mtime}|{truth}|{truth.stat().st_mtime}".encode()).hexdigest()[:16]
+    log = WOUT / f"metrics_{key}.json"
+    if not log.exists():
+        tmp = log.with_suffix(".tmp")
+        p = subprocess.run([str(c) for c in vmaf_cmd(out, truth, tmp, w, h, rate)], capture_output=True, text=True)
+        if p.returncode:
+            raise HTTPException(500, p.stderr[-1000:])
+        tmp.replace(log)
+    return summarize(json.loads(log.read_text())["frames"], r)
+
+
+app.mount("/webgpu/out", StaticFiles(directory=WOUT), name="webgpu-out")
+app.mount("/samples", StaticFiles(directory=SAMPLES, check_dir=False), name="samples")
 app.mount("/jobs", StaticFiles(directory=JOBS), name="jobs")
 app.mount("/uploads", StaticFiles(directory=UPLOADS), name="uploads")  # originals for the side-by-side player
+app.mount("/webgpu", StaticFiles(directory=WEBGPU), name="webgpu-assets")  # RIFE modules and model, after specific routes
 
 for f in sorted(JOBS.glob("*/job.json")):
     j = json.loads(f.read_text())

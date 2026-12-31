@@ -1,0 +1,80 @@
+{
+  "model": "RIFE 4.26",
+  "source": "https://huggingface.co/hzwer/RIFE/resolve/01fdc7e97404120c243c3ea7b427046e5dc7643e/RIFEv4.26_0921.zip",
+  "sourceSha256": "1fa9b9cda3d9b8c3e301359e2595960902f97bf926c08598b0e9957a3f3f760e",
+  "opset": 16,
+  "sha256": "3375fe13a1cac7fc33ace2806f3c8512f9f5aaa81d77f0b2893e21a68df6787a",
+  "bytes": 22792433,
+  "dtype": "float32",
+  "padding": "zero, right/bottom to multiple of 64",
+  "scales": [
+    16,
+    8,
+    4,
+    2,
+    1
+  ],
+  "inputs": [
+    "img0",
+    "img1",
+    "timestep"
+  ],
+  "checks": [
+    {
+      "height": 128,
+      "width": 192,
+      "timestep": 0.2,
+      "mae": 4.2697452045104e-06,
+      "max": 0.0010039806365966797
+    },
+    {
+      "height": 128,
+      "width": 192,
+      "timestep": 0.4,
+      "mae": 2.4421389753115363e-05,
+      "max": 0.0019597411155700684
+    },
+    {
+      "height": 128,
+      "width": 192,
+      "timestep": 0.6,
+      "mae": 9.002978003991302e-06,
+      "max": 0.0017669498920440674
+    },
+    {
+      "height": 128,
+      "width": 192,
+      "timestep": 0.8,
+      "mae": 6.369307811837643e-06,
+      "max": 0.002526998519897461
+    },
+    {
+      "height": 192,
+      "width": 256,
+      "timestep": 0.2,
+      "mae": 3.1131690775509924e-05,
+      "max": 0.014236390590667725
+    },
+    {
+      "height": 192,
+      "width": 256,
+      "timestep": 0.4,
+      "mae": 1.7034446500474587e-05,
+      "max": 0.0022634267807006836
+    },
+    {
+      "height": 192,
+      "width": 256,
+      "timestep": 0.6,
+      "mae": 2.3113467250368558e-05,
+      "max": 0.005973130464553833
+    },
+    {
+      "height": 192,
+      "width": 256,
+      "timestep": 0.8,
+      "mae": 2.3377979232463986e-05,
+      "max": 0.007204949855804443
+    }
+  ]
+}
